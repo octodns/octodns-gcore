@@ -1152,6 +1152,29 @@ class TestGCoreProvider(TestCase):
         provider = GCoreProvider("test_id", token="token")
         self.assertIsInstance(provider, _BaseProvider)
 
+    def test_plan_delete_dynamic(self):
+        provider = GCoreProvider("test_id", token="token")
+        record = {
+            "name": "geo.unit.tests",
+            "type": "A",
+            "ttl": 60,
+            "filters": [
+                {"type": "geodns"},
+                {"type": "default", "limit": 1, "strict": False},
+                {"type": "first_n", "limit": 1},
+            ],
+            "resource_records": [
+                {"content": ["1.2.3.4"], "meta": {"continents": ["EU"]}},
+                {"content": ["2.3.4.5"], "meta": {"default": True}},
+            ],
+        }
+        provider.zone_records = Mock(return_value=([record], True))
+
+        plan = provider.plan(Zone("unit.tests.", []))
+        self.assertEqual(1, len(plan.changes))
+        self.assertIsInstance(plan.changes[0], Delete)
+        self.assertTrue(plan.changes[0].existing.dynamic)
+
     def test__process_desired_zone_dynamic(self):
         provider = GCoreProvider(
             "test_id", token="token", strict_supports=False
