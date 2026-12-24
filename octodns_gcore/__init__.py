@@ -756,7 +756,10 @@ class _BaseProvider(BaseProvider):
 
             update = False
 
-            desired_record = desired_records[record]
+            desired_record = desired_records.get(record)
+            if desired_record is None:
+                # it's being deleted
+                continue
             if record.octodns == desired_record.octodns:
                 continue
             update = True
