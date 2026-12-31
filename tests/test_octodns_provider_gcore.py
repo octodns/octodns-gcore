@@ -2,13 +2,16 @@
 #
 #
 
+from copy import deepcopy
 from os.path import dirname, join
 from unittest import TestCase
 from unittest.mock import Mock, call
 
+from helpers import UNMANAGED, with_managed_by, without_managed_by
 from requests_mock import ANY
 from requests_mock import mock as requests_mock
 
+from octodns.provider import SupportsException
 from octodns.provider.yaml import YamlProvider
 from octodns.record import Create, Delete, Record, Update
 from octodns.zone import Zone
@@ -1272,3 +1275,148 @@ class TestGCoreProvider(TestCase):
 
                     value0 = record.dynamic.pools[pool].data["values"][0]
                     assert value0['value'] == record.values[0]
+
+
+class TestGCoreProviderUnmanaged(TestCase):
+    # geos of the first rule, before and after the unsupported ones are removed
+    FILTERED = (['EU', 'NA-US-CA'], ['EU'])
+    DROPPED = (['NA-US-CA'], None)
+
+    LIVE = {
+        'name': 'www.unit.tests',
+        'type': 'A',
+        'ttl': 300,
+        'filters': [
+            {'type': 'geodns'},
+            {'type': 'default', 'limit': 1, 'strict': False},
+            {'type': 'first_n', 'limit': 1},
+        ],
+        'resource_records': [
+            {'content': ['1.1.1.1'], 'meta': {'continents': ['EU']}},
+            {'content': ['2.2.2.2'], 'meta': {'default': True}},
+        ],
+    }
+
+    def _provider(self, **kwargs):
+        provider = GCoreProvider('test', token='token', **kwargs)
+        provider._client.zone_records = Mock(return_value=[self.LIVE])
+        provider._client._request = Mock()
+        return provider
+
+    def _desired(self, geos, octodns):
+        data = {
+            'ttl': 300,
+            'type': 'A',
+            'value': '2.2.2.2',
+            'dynamic': {
+                'pools': {
+                    'one': {'values': [{'value': '1.1.1.1'}]},
+                    'two': {'values': [{'value': '2.2.2.2'}]},
+                },
+                'rules': [{'geos': geos, 'pool': 'one'}, {'pool': 'two'}],
+            },
+            'octodns': octodns,
+        }
+        zone = Zone('unit.tests.', [])
+        zone.add_record(Record.new(zone, 'www', data, lenient=True))
+        return zone
+
+    def _data(self, zone):
+        # data shares the rule dicts with the record, snapshot them
+        (record,) = zone.records
+        return deepcopy(record.data)
+
+    def _geo_warnings(self, log):
+        # core warns about other things too, the missing root NS for one
+        return [c for c in log.warning.call_args_list if 'NA-US' in c.args[1]]
+
+    def _assert_processed(self, provider, case, octodns):
+        geos, expected_geos = case
+        desired = self._desired(geos, octodns)
+        before = self._data(desired)
+
+        result = provider._process_desired_zone(desired.copy())
+
+        self.assertEqual(before, self._data(desired))
+        expected = deepcopy(before)
+        rules = expected['dynamic']['rules']
+        if expected_geos:
+            rules[0]['geos'] = expected_geos
+        else:
+            del rules[0]
+        self.assertEqual(expected, self._data(result))
+
+    @with_managed_by()
+    def test_process_desired_zone_managed(self):
+        for case in (self.FILTERED, self.DROPPED):
+            for octodns in ({}, {'included': ['test']}):
+                with self.subTest(case=case, octodns=octodns):
+                    provider = self._provider(strict_supports=False)
+                    provider.log = Mock()
+                    self._assert_processed(provider, case, octodns)
+                    self.assertEqual(1, len(self._geo_warnings(provider.log)))
+                    with self.assertRaises(SupportsException):
+                        self._provider(strict_supports=True).plan(
+                            self._desired(case[0], octodns)
+                        )
+
+    @with_managed_by()
+    def test_process_desired_zone_unmanaged(self):
+        for case in (self.FILTERED, self.DROPPED):
+            for octodns in UNMANAGED:
+                with self.subTest(case=case, octodns=octodns):
+                    provider = self._provider(strict_supports=True)
+                    provider.log = Mock()
+                    self._assert_processed(provider, case, octodns)
+                    self.assertEqual([], self._geo_warnings(provider.log))
+
+    def _assert_updates(self, provider, octodns):
+        plan = provider.plan(self._desired(['EU'], octodns))
+        self.assertEqual(
+            [('Update', 'www')],
+            [(c.__class__.__name__, c.record.name) for c in plan.changes],
+        )
+        provider.apply(plan)
+        self.assertEqual(
+            'PUT', provider._client._request.call_args_list[-1].args[0]
+        )
+
+    # only differs from the live record in its octodns data
+    MARKER = {'gcore': {'marker': True}}
+
+    @with_managed_by()
+    def test_extra_changes_managed(self):
+        for octodns in ({}, {'included': ['test']}):
+            with self.subTest(octodns=octodns):
+                self._assert_updates(
+                    self._provider(), {**self.MARKER, **octodns}
+                )
+
+    @with_managed_by()
+    def test_extra_changes_unmanaged(self):
+        for octodns in UNMANAGED:
+            with self.subTest(octodns=octodns):
+                desired = self._desired(['EU'], {**self.MARKER, **octodns})
+                self.assertIsNone(self._provider().plan(desired))
+
+    @without_managed_by()
+    def test_old_core(self):
+        for octodns in UNMANAGED:
+            for case in (self.FILTERED, self.DROPPED):
+                with self.subTest(case=case, octodns=octodns):
+                    with self.assertRaises(SupportsException):
+                        self._provider(
+                            strict_supports=True
+                        )._process_desired_zone(self._desired(case[0], octodns))
+                    self._assert_processed(
+                        self._provider(strict_supports=False), case, octodns
+                    )
+
+            with self.subTest(octodns=octodns):
+                provider = self._provider()
+                existing = Zone('unit.tests.', [])
+                provider.populate(existing, lenient=True)
+                extras = provider._extra_changes(
+                    existing, self._desired(['EU'], octodns), []
+                )
+                self.assertEqual(['www'], [c.record.name for c in extras])
