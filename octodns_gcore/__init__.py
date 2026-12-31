@@ -856,7 +856,8 @@ class _BaseProvider(BaseProvider):
                 if rules != dynamic.rules:
                     record = record.copy()
                     record.dynamic.rules = rules
-                    desired.add_record(record, replace=True)
+                    # lenient since the zone already accepted the record
+                    desired.add_record(record, replace=True, lenient=True)
         return super()._process_desired_zone(desired)
 
 

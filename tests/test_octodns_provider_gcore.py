@@ -1360,6 +1360,20 @@ class TestGCoreProviderUnmanaged(TestCase):
                             self._desired(case[0], octodns)
                         )
 
+    def test_process_desired_zone_sub_zone(self):
+        # a leniently loaded zone can have records at a sub-zone's name
+        for geos, expected in (self.FILTERED, self.DROPPED):
+            with self.subTest(geos=geos):
+                desired = Zone('unit.tests.', ['www'])
+                for record in self._desired(geos, {}).records:
+                    desired.add_record(record, lenient=True)
+                provider = self._provider(strict_supports=False)
+                result = provider._process_desired_zone(desired)
+                self.assertEqual(
+                    expected,
+                    self._data(result)['dynamic']['rules'][0].get('geos'),
+                )
+
     @with_managed_by()
     def test_process_desired_zone_unmanaged(self):
         for case in (self.FILTERED, self.DROPPED):
@@ -1370,7 +1384,18 @@ class TestGCoreProviderUnmanaged(TestCase):
                     self._assert_processed(provider, case, octodns)
                     self.assertEqual([], self._geo_warnings(provider.log))
 
+    def _extras(self, provider, octodns):
+        # called directly as core's own diff also finds changes, populate
+        # doesn't use the same pool names and rule order
+        existing = Zone('unit.tests.', [])
+        provider.populate(existing, lenient=True)
+        return provider._extra_changes(
+            existing, self._desired(['EU'], octodns), []
+        )
+
     def _assert_updates(self, provider, octodns):
+        extras = self._extras(provider, octodns)
+        self.assertEqual(['www'], [c.record.name for c in extras])
         plan = provider.plan(self._desired(['EU'], octodns))
         self.assertEqual(
             [('Update', 'www')],
@@ -1381,7 +1406,7 @@ class TestGCoreProviderUnmanaged(TestCase):
             'PUT', provider._client._request.call_args_list[-1].args[0]
         )
 
-    # only differs from the live record in its octodns data
+    # octodns data the live record doesn't have
     MARKER = {'gcore': {'marker': True}}
 
     @with_managed_by()
@@ -1413,10 +1438,5 @@ class TestGCoreProviderUnmanaged(TestCase):
                     )
 
             with self.subTest(octodns=octodns):
-                provider = self._provider()
-                existing = Zone('unit.tests.', [])
-                provider.populate(existing, lenient=True)
-                extras = provider._extra_changes(
-                    existing, self._desired(['EU'], octodns), []
-                )
+                extras = self._extras(self._provider(), octodns)
                 self.assertEqual(['www'], [c.record.name for c in extras])
