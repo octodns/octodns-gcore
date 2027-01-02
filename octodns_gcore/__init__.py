@@ -6,6 +6,7 @@ import http
 import logging
 import urllib.parse
 from collections import defaultdict
+from copy import copy
 
 from requests import Session
 
@@ -16,6 +17,12 @@ from octodns.record import GeoCodes, Record, Update
 
 # TODO: remove __VERSION__ with the next major version release
 __version__ = __VERSION__ = '1.0.0'
+
+# Record.managed_by and the record argument to supports_warn_or_except
+# both arrived after octoDNS 1.23.0. This flag and the helpers that use
+# it can be removed once octodns>1.23.0 is this provider's minimum
+# required version.
+_HAS_MANAGED_BY = hasattr(Record, 'managed_by')
 
 
 class GCoreClientException(ProviderException):
@@ -173,6 +180,15 @@ class _BaseProvider(BaseProvider):
             login=login,
             password=password,
         )
+
+    def _manages(self, record):
+        return record.managed_by(self.id) if _HAS_MANAGED_BY else True
+
+    def _supports_warn_or_except(self, msg, fallback, record):
+        if _HAS_MANAGED_BY:
+            self.supports_warn_or_except(msg, fallback, record=record)
+        else:
+            self.supports_warn_or_except(msg, fallback)
 
     def _add_dot_if_need(self, value):
         return f"{value}." if not value.endswith(".") else value
@@ -760,6 +776,9 @@ class _BaseProvider(BaseProvider):
             if desired_record is None:
                 # it's being deleted
                 continue
+            # existing records carry no flags, only desired can tell us
+            if not self._manages(desired_record):
+                continue
             if record.octodns == desired_record.octodns:
                 continue
             update = True
@@ -817,7 +836,7 @@ class _BaseProvider(BaseProvider):
                     if not filtered_geos:
                         msg = f'NA-US- and NA-CA-* not supported for {record.fqdn}'
                         fallback = f'skipping rule {index}'
-                        self.supports_warn_or_except(msg, fallback)
+                        self._supports_warn_or_except(msg, fallback, record)
                         continue
                     elif geos != filtered_geos:
                         msg = f'NA-US- and NA-CA-* not supported for {record.fqdn}'
@@ -827,14 +846,18 @@ class _BaseProvider(BaseProvider):
                             f'filtering rule {index} from ({before}) to '
                             f'({after})'
                         )
-                        self.supports_warn_or_except(msg, fallback)
-                        rule.data['geos'] = filtered_geos
+                        self._supports_warn_or_except(msg, fallback, record)
+                        # the rule belongs to the source record, which other
+                        # targets share, change a copy of it
+                        rule = copy(rule)
+                        rule.data = {**rule.data, 'geos': filtered_geos}
                     rules.append(rule)
 
                 if rules != dynamic.rules:
                     record = record.copy()
                     record.dynamic.rules = rules
-                    desired.add_record(record, replace=True)
+                    # lenient since the zone already accepted the record
+                    desired.add_record(record, replace=True, lenient=True)
         return super()._process_desired_zone(desired)
 
 
